@@ -1,0 +1,153 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
+#include <ArduinoJson.h> // 請先在程式庫管理員安裝 ArduinoJson (建議 v6 或 v7)
+
+const char* ssid = "labor";
+const char* password = "98668800";
+
+const char* CURRENT_VERSION = "0.0.2";
+
+// 替換為你的 GitHub 原始檔 (raw) JSON 網址，例如：
+// https://raw.githubusercontent.com/<帳號>/<倉庫>/<分支>/version.json
+const char* VERSION_JSON_URL = "https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/version.json";
+
+void performOTA(const char* binUrl) {
+  WiFiClientSecure client;
+  client.setInsecure(); // 簡化 SSL 憑證驗證；正式產品建議載入根憑證
+
+  HTTPClient https;
+  https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); // GitHub Release 下載常有 302 轉址
+
+  Serial.print("下載韌體中: ");
+  Serial.println(binUrl);
+
+  if (!https.begin(client, binUrl)) {
+    Serial.println("無法連線至韌體網址");
+    return;
+  }
+
+  int httpCode = https.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("韌體下載失敗，HTTP 狀態碼: %d\n", httpCode);
+    https.end();
+    return;
+  }
+
+  int contentLength = https.getSize();
+  Serial.printf("韌體大小: %d bytes\n", contentLength);
+
+  if (contentLength <= 0) {
+    Serial.println("無法取得有效的韌體大小");
+    https.end();
+    return;
+  }
+
+  if (!Update.begin(contentLength)) {
+    Serial.println("Update.begin() 失敗，空間不足或分區不支援 OTA");
+    Update.printError(Serial);
+    https.end();
+    return;
+  }
+
+  WiFiClient* stream = https.getStreamPtr();
+  size_t written = Update.writeStream(*stream);
+
+  if (written == (size_t)contentLength) {
+    Serial.printf("寫入完成: %u bytes\n", written);
+  } else {
+    Serial.printf("寫入不完整: %u / %d bytes\n", written, contentLength);
+  }
+
+  if (Update.end()) {
+    if (Update.isFinished()) {
+      Serial.println("OTA 更新成功！即將重新啟動...");
+      delay(1000);
+      ESP.restart();
+    } else {
+      Serial.println("OTA 未完整結束");
+    }
+  } else {
+    Serial.print("Update 發生錯誤: ");
+    Update.printError(Serial);
+  }
+
+  https.end();
+}
+
+void checkForUpdate() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi 未連線，略過檢查更新");
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient https;
+  https.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  Serial.println("正在從 GitHub 檢查版本...");
+  if (!https.begin(client, VERSION_JSON_URL)) {
+    Serial.println("無法連線至 version.json");
+    return;
+  }
+
+  int httpCode = https.GET();
+  if (httpCode != HTTP_CODE_OK) {
+    Serial.printf("取得 version.json 失敗，HTTP 狀態碼: %d\n", httpCode);
+    https.end();
+    return;
+  }
+
+  String payload = https.getString();
+  https.end();
+
+  JsonDocument doc; // 若使用 ArduinoJson v6，可改用 StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, payload);
+  if (error) {
+    Serial.print("JSON 解析失敗: ");
+    Serial.println(error.c_str());
+    return;
+  }
+
+  const char* latestVersion = doc["version"] | "";
+  const char* firmwareUrl   = doc["url"] | "";
+
+  Serial.printf("目前版本: %s | 最新版本: %s\n", CURRENT_VERSION, latestVersion);
+
+  if (strlen(latestVersion) > 0 && strcmp(latestVersion, CURRENT_VERSION) != 0) {
+    Serial.println("發現新版本，開始更新...");
+    if (strlen(firmwareUrl) > 0) {
+      performOTA(firmwareUrl);
+    } else {
+      Serial.println("JSON 中缺少 url 欄位");
+    }
+  } else {
+    Serial.println("目前已是最新版本");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.printf("啟動中，目前版本 V%s\n", CURRENT_VERSION);
+
+  WiFi.begin(ssid, password);
+  Serial.print("連線 Wi-Fi 中");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("已連線，IP: ");
+  Serial.println(WiFi.localIP());
+
+  // 開機時檢查一次更新
+  checkForUpdate();
+}
+
+void loop() {
+  // 若需要定時檢查（例如每 1 小時），可搭配 millis() 呼叫 checkForUpdate()
+  delay(1000);
+}
